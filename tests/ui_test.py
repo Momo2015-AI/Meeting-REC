@@ -68,6 +68,25 @@ def main() -> int:
           and "battery energy storage" in partial and on_top
           and geo.startswith(str(cfg.ui.width)) and pair_ok
           and "翻译降级" not in body and "429" not in body)
+
+    # 主题热切换：深/浅一键互换，窗口底色随之变化、可复原
+    bg_before = win.root.cget("bg")
+    btn_before = win.theme_btn.cget("text")
+    win._toggle_theme()
+    win.root.update()
+    bg_mid = win.root.cget("bg")
+    btn_mid = win.theme_btn.cget("text")
+    body_light = win.text.get("1.0", "end").strip()
+    win._toggle_theme()
+    win.root.update()
+    bg_back = win.root.cget("bg")
+    theme_ok = (bg_before != bg_mid and bg_before == bg_back
+                and btn_before != btn_mid
+                and "261 kWh" in body_light)  # 主题切换不丢字幕内容
+    print(f"  主题热切换：{'通过' if theme_ok else '未通过'}"
+          f"（{bg_before} → {bg_mid} → {bg_back}，按钮 {btn_before}/{btn_mid}）")
+    ok = ok and theme_ok
+
     win.root.destroy()
     print(f"  配对检查：{'通过' if pair_ok else '未通过'}")
     print(f"  降级提示静默：{'通过' if '翻译降级' not in body else '未通过（正文仍显示降级细节）'}")

@@ -101,12 +101,13 @@ class SummaryCfg:
 @dataclass
 class UiCfg:
     enabled: bool = True
-    width: int = 900
-    height: int = 200
+    width: int = 940
+    height: int = 300
     opacity: float = 0.92
     always_on_top: bool = True
     font_size: int = 13
     autostart: bool = False       # 不自动采集：必须点击「开始」才监听系统音频
+    theme: str = "dark"           # 界面配色："dark" | "light"（状态条按钮可热切换）
 
 
 @dataclass

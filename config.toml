@@ -123,12 +123,13 @@ system_prompt = "你是专业的会议纪要助理，负责依据转写内容撰
 
 [ui]
 enabled = true
-width = 900
-height = 200
+width = 940
+height = 300
 opacity = 0.92
 always_on_top = true
 font_size = 13
 autostart = false       # 不自动采集：必须点击「开始」才监听系统音频
+theme = "dark"          # 界面配色：dark | light（状态条右侧按钮可随时热切换）
 
 [output]
 dir = "output"         # 纪要与录音输出根目录

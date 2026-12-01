@@ -1,6 +1,13 @@
-"""tkinter 置顶悬浮字幕窗（暗色半透明，可拖动，Esc 退出）。
+"""tkinter 置顶悬浮字幕窗（深/浅色可切换，四层布局，可拖动，Esc 退出）。
+
+四层布局（自上而下）：
+  1. 状态条   —— 采集状态、语种方向、翻译徽标、降级徽标、主题切换
+  2. 设置条   —— 音频源 / 引擎 / 翻译开关 / 重识别 / 目录 / 清屏 / 开始
+  3. 字幕区   —— 中间结果行 + 原文/译文正文（中央「开始」引导层盖在其上）
+  4. 底栏     —— 会话输出目录 + 操作提示
 
 翻译开启时原文/译文成对显示；按需翻译关闭时只显示识别原文。
+主题通过状态条右侧按钮热切换，无需重启；配色取自模块级 THEMES。
 """
 from __future__ import annotations
 
@@ -14,14 +21,57 @@ from tkinter import ttk
 from .capture import SOURCES, SOURCE_LABELS
 from .transcriber import MeetingTranscriber
 
-BG = "#1f2328"
-FG_ORIG = "#c9d1d9"
-FG_TRANS = "#f0f6fc"
-FG_PARTIAL = "#8b949e"
-FG_ACCENT = "#58a6ff"
-
 # 提示里的 JSON 错误体（火山方舟等会回一整段）在界面上一律折叠掉
 _JSON_BLOB = re.compile(r"\{[^{}]*\}")
+
+# ---------------- 主题配色 ----------------
+# dark = GitHub Dark 系；light = GitHub Light 系。键在两套里必须一一对应，
+# _apply_theme() 按键全量重刷控件，缺键会在切换时报 KeyError。
+THEMES: dict[str, dict[str, str]] = {
+    "dark": {
+        "bg": "#17191d",          # 窗口底色（字幕区）
+        "surface": "#1f2328",     # 状态条 / 设置条
+        "surface2": "#24292f",    # 底栏、输入控件
+        "border": "#30363d",      # 分隔线 / 描边
+        "fg": "#e6edf3",          # 主文本（原文）
+        "fg_dim": "#8b949e",      # 次要文本（中间结果）
+        "fg_muted": "#6e7681",    # 弱化文本（底栏提示）
+        "accent": "#58a6ff",
+        "trans": "#f0f6fc",       # 译文（加粗）
+        "success": "#3fb950",
+        "warn": "#d29922",
+        "err": "#f85149",
+        "btn_bg": "#2d333b",
+        "btn_fg": "#c9d1d9",
+        "btn_active": "#373f47",
+        "primary": "#238636",     # 开始 / 翻译开
+        "primary_active": "#2ea043",
+        "stop": "#da3633",        # 停止
+    },
+    "light": {
+        "bg": "#f6f8fa",
+        "surface": "#ffffff",
+        "surface2": "#eef1f4",
+        "border": "#d7dde3",
+        "fg": "#1f2328",
+        "fg_dim": "#59636e",
+        "fg_muted": "#8c959f",
+        "accent": "#0969da",
+        "trans": "#0550ae",
+        "success": "#1a7f37",
+        "warn": "#9a6700",
+        "err": "#cf222e",
+        "btn_bg": "#eaeef2",
+        "btn_fg": "#1f2328",
+        "btn_active": "#dde3e9",
+        "primary": "#1f883d",
+        "primary_active": "#1a7f37",
+        "stop": "#cf222e",
+    },
+}
+
+FONT = "Microsoft YaHei"
+FONT_MONO = "Consolas"
 
 
 def _brief_msg(text: str, limit: int = 90) -> str:
@@ -54,6 +104,7 @@ class SubtitleWindow:
         self._anchors: dict[int, str] = {}
         self._cleared = 0
         self._started_once = False     # 是否已经开过一场（决定中央提示是否还显示）
+        self._last_state = "init"      # 主题切换时按最后状态重刷按钮/徽标
         # 引擎切换结果队列：后台线程投递，UI 主线程消费（tkinter 非线程安全）
         self._engine_result: "queue_mod.Queue[tuple]" = queue_mod.Queue()
         # 音频源切换结果队列（设备枚举可能耗时，同样放后台线程）
@@ -62,90 +113,159 @@ class SubtitleWindow:
         self._tr_ok = True
         self._source_switching = False
 
+        theme = getattr(cfg.ui, "theme", "dark")
+        self._theme_name = theme if theme in THEMES else "dark"
+
         self.root = tk.Tk()
         self.root.title("会议实时字幕")
         self.root.geometry(f"{cfg.ui.width}x{cfg.ui.height}+80+120")
+        self.root.minsize(720, 240)
         self.root.attributes("-topmost", bool(cfg.ui.always_on_top))
         self.root.attributes("-alpha", float(cfg.ui.opacity))
-        self.root.configure(bg=BG)
+        self.root.configure(bg=self._p()["bg"])
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.bind("<Escape>", lambda e: self._on_close())
         self._build()
+        self._apply_theme()
         # 不自动开始：等用户点「开始」才采集系统音频
         if getattr(cfg.ui, "autostart", False):
             self.root.after(150, self._toggle)
         self.root.after(80, self._poll)
 
+    # ---------------- 主题 ----------------
+
+    def _p(self) -> dict[str, str]:
+        """当前主题色板。"""
+        return THEMES[self._theme_name]
+
+    def _toggle_theme(self) -> None:
+        """深 / 浅色热切换：重建配色并全量重刷控件，不中断采集。"""
+        self._theme_name = "light" if self._theme_name == "dark" else "dark"
+        self._apply_theme()
+
+    def _style_comboboxes(self) -> None:
+        """下拉框是 ttk 控件，配色走 Style；弹出列表用 option_add 传色。"""
+        p = self._p()
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except Exception:  # noqa: BLE001
+            pass
+        style.configure(
+            "TCombobox",
+            fieldbackground=p["surface2"], background=p["btn_bg"],
+            foreground=p["fg"], arrowcolor=p["fg_dim"],
+            bordercolor=p["border"], lightcolor=p["surface2"],
+            darkcolor=p["surface2"], borderwidth=1, padding=2)
+        style.map(
+            "TCombobox",
+            fieldbackground=[("disabled", p["surface"]), ("readonly", p["surface2"])],
+            foreground=[("disabled", p["fg_muted"])],
+            arrowcolor=[("disabled", p["fg_muted"])])
+        self.root.option_add("*TCombobox*Listbox.background", p["surface2"])
+        self.root.option_add("*TCombobox*Listbox.foreground", p["fg"])
+        self.root.option_add("*TCombobox*Listbox.selectBackground", p["primary"])
+        self.root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+        self.root.option_add("*TCombobox*Listbox.font", (FONT, 9))
+
+    def _apply_theme(self) -> None:
+        """把当前色板刷到全部控件上（构建后首次调用 + 每次主题切换）。"""
+        p = self._p()
+        self.root.configure(bg=p["bg"])
+        # 状态条
+        for w in (self.bar, self.status, self.lang_lbl, self.tr_lbl,
+                  self.degrade_lbl):
+            try:
+                w.configure(bg=p["surface"])
+            except Exception:  # noqa: BLE001
+                pass
+        self.status.configure(fg=p["fg_dim"])
+        self.lang_lbl.configure(fg=p["accent"])
+        self.theme_btn.configure(
+            text="🌙 深色" if self._theme_name == "dark" else "☀ 浅色",
+            bg=p["surface"], fg=p["fg_dim"], activebackground=p["btn_active"])
+        self._refresh_tr_badge()
+        # 分隔线
+        for sep in (self.sep1, self.sep2, self.sep3):
+            sep.configure(bg=p["border"])
+        # 设置条
+        for w in (self.bar2, self.src_cap, self.eng_cap, self.hint_lbl):
+            try:
+                w.configure(bg=p["surface"])
+            except Exception:  # noqa: BLE001
+                pass
+        self.src_cap.configure(fg=p["fg_muted"])
+        self.eng_cap.configure(fg=p["fg_muted"])
+        self.hint_lbl.configure(fg=p["fg_dim"])
+        for b in (self.clear_btn, self.dir_btn, self.rs_btn):
+            b.configure(bg=p["btn_bg"], fg=p["btn_fg"],
+                        activebackground=p["btn_active"], activeforeground=p["btn_fg"])
+        self._style_comboboxes()
+        self._refresh_tr_button()
+        self._set_state(self._last_state)
+        # 字幕区
+        self.partial_lbl.configure(bg=p["bg"], fg=p["fg_dim"])
+        self.text.configure(bg=p["bg"], fg=p["fg"])
+        self.text.tag_config("orig", foreground=p["fg"])
+        self.text.tag_config("trans", foreground=p["trans"])
+        self.text.tag_config("err", foreground=p["err"])
+        self.text.tag_config("note", foreground=p["warn"])
+        # 中央引导层
+        for w in (self.start_overlay, self.start_tip):
+            w.configure(bg=p["bg"])
+        self.start_tip.configure(fg=p["fg_dim"])
+        self.start_big.config(bg=p["primary"], activebackground=p["primary_active"])
+        # 底栏
+        self.bottom.configure(bg=p["surface2"])
+        self.session_lbl.configure(bg=p["surface2"], fg=p["fg_muted"])
+        self.tip_lbl.configure(bg=p["surface2"], fg=p["fg_muted"])
+
     # ---------------- 界面构建 ----------------
 
     def _build(self) -> None:
-        bar = tk.Frame(self.root, bg=BG)
-        bar.pack(fill="x", side="top")
-        self.status = tk.Label(bar, text="● 待开始", fg="#8b949e", bg=BG,
-                               font=("Microsoft YaHei", 10))
-        self.status.pack(side="left", padx=10)
+        p = self._p()
+
+        # ---- 第 1 层：状态条 ----
+        self.bar = tk.Frame(self.root, bg=p["surface"])
+        self.bar.pack(fill="x", side="top")
+        self.status = tk.Label(self.bar, text="● 待开始", fg=p["fg_dim"], bg=p["surface"],
+                               font=(FONT, 10, "bold"))
+        self.status.pack(side="left", padx=(12, 4), pady=6)
         self.lang_lbl = tk.Label(
-            bar,
+            self.bar,
             text=f"AUTO → {self.cfg.translate.target_lang.upper()}",
-            fg=FG_PARTIAL, bg=BG, font=("Consolas", 10))
-        self.lang_lbl.pack(side="left", padx=6)
+            fg=p["accent"], bg=p["surface"], font=(FONT_MONO, 9))
+        self.lang_lbl.pack(side="left", padx=8)
         # 翻译后端状态徽标（预检结果在启动后异步到达，这里先显示占位）
         tr_ok = self.t.translator.enabled and self.t.translate_on
         self.tr_lbl = tk.Label(
-            bar,
+            self.bar,
             text=("翻译已就绪" if tr_ok else "仅转写"),
-            fg=("#3fb950" if tr_ok else "#d29922"), bg=BG, font=("Microsoft YaHei", 9))
+            fg=(p["success"] if tr_ok else p["warn"]), bg=p["surface"],
+            font=(FONT, 9))
         self.tr_lbl.pack(side="left", padx=2)
         # 降级徽标：仅在翻译路线偏离首选时出现，常驻显示当前后端/模型。
-        # 用状态徽标表达降级，避免靠反复弹提示刷屏。
-        self.degrade_lbl = tk.Label(bar, text="", fg="#d29922", bg=BG,
-                                   font=("Microsoft YaHei", 9))
+        self.degrade_lbl = tk.Label(self.bar, text="", fg=p["warn"], bg=p["surface"],
+                                    font=(FONT, 9))
         self.degrade_lbl.pack(side="left", padx=2)
-        # 识别引擎切换：下拉菜单，常驻显示当前引擎。
-        # 采集中禁用（识别器正被采集线程调用，换掉会撕裂状态）。
-        # 注意：下拉框的值是**展示标签**（Vosk / SenseVoice），
-        # 与内部引擎名（vosk / sensevoice）一一映射，绝不能混用——
-        # 混用会让初值不在选项列表里，tkinter 下拉框会显示成空。
-        self.engine_var = tk.StringVar(
-            value=ENGINES.get(self.t.engine, (self.t.engine, ""))[0])
-        self.engine_btn = ttk.Combobox(
-            bar, textvariable=self.engine_var, state="readonly", width=13,
-            values=[ENGINES.get(e, (e, ""))[0] for e in ENGINES],
-            font=("Microsoft YaHei", 9))
-        self.engine_btn.pack(side="right", padx=4, pady=4)
-        self.engine_btn.bind("<<ComboboxSelected>>", self._on_engine_pick)
-        self._engine_name_by_label = {
-            ENGINES[e][0]: e for e in ENGINES
-        }
-        self._engine_label_by_name = {e: ENGINES[e][0] for e in ENGINES}
-        self.btn = tk.Button(bar, text="▶ 开始", command=self._toggle, bg="#238636",
-                             fg="#ffffff", relief="flat",
-                             font=("Microsoft YaHei", 10), padx=14, cursor="hand2")
-        self.btn.pack(side="right", padx=8, pady=4)
-        # 清屏：只清除界面显示，不影响已落盘的 MD 文档
-        self.clear_btn = tk.Button(bar, text="清屏", command=self._clear_screen, bg="#30363d",
-                                   fg="#c9d1d9", relief="flat",
-                                   font=("Microsoft YaHei", 9), cursor="hand2")
-        self.clear_btn.pack(side="right", padx=4, pady=4)
-        self.dir_btn = tk.Button(bar, text="打开目录", command=self._open_dir, bg="#30363d",
-                                 fg="#c9d1d9", relief="flat",
-                                 font=("Microsoft YaHei", 9), cursor="hand2")
-        self.dir_btn.pack(side="right", padx=4, pady=4)
-        # 离线重识别：用 whisper.cpp 对本场 meeting.wav 重新转写（Vosk small 快而糙，
-        # whisper small 慢而准；识别质量不满意时可事后校正）
-        self.rs_btn = tk.Button(bar, text="重识别", command=self._rescore, bg="#30363d",
-                                fg="#c9d1d9", relief="flat",
-                                font=("Microsoft YaHei", 9, "italic"), cursor="hand2")
-        self.rs_btn.pack(side="right", padx=4, pady=4)
-        for w in (bar, self.status, self.lang_lbl, self.tr_lbl, self.degrade_lbl):
+        # 主题切换：状态条右侧，深/浅一键互换
+        self.theme_btn = tk.Label(self.bar, text="🌙 深色", fg=p["fg_dim"], bg=p["surface"],
+                                  font=(FONT, 9), cursor="hand2", padx=10)
+        self.theme_btn.pack(side="right", padx=8)
+        self.theme_btn.bind("<Button-1>", lambda e: self._toggle_theme())
+        for w in (self.bar, self.status, self.lang_lbl, self.tr_lbl, self.degrade_lbl):
             w.bind("<ButtonPress-1>", self._press)
             w.bind("<B1-Motion>", self._motion)
 
-        # ---- 第二行工具条：音频源选择 + 按需翻译开关 ----
-        bar2 = tk.Frame(self.root, bg=BG)
-        bar2.pack(fill="x", side="top")
-        tk.Label(bar2, text="音频源", fg=FG_PARTIAL, bg=BG,
-                 font=("Microsoft YaHei", 9)).pack(side="left", padx=(10, 2))
+        self.sep1 = tk.Frame(self.root, height=1, bg=p["border"])
+        self.sep1.pack(fill="x", side="top")
+
+        # ---- 第 2 层：设置条 ----
+        self.bar2 = tk.Frame(self.root, bg=p["surface"])
+        self.bar2.pack(fill="x", side="top")
+        self.src_cap = tk.Label(self.bar2, text="音源", fg=p["fg_muted"], bg=p["surface"],
+                                font=(FONT, 9))
+        self.src_cap.pack(side="left", padx=(12, 2))
         self._source_label_by_name = {s: SOURCE_OPTIONS.get(s, SOURCE_LABELS[s])
                                       for s in SOURCES}
         self._source_name_by_label = {v: k for k, v in
@@ -154,47 +274,107 @@ class SubtitleWindow:
             value=self._source_label_by_name.get(self.t.audio_source,
                                                  self.t.audio_source))
         self.source_btn = ttk.Combobox(
-            bar2, textvariable=self.source_var, state="readonly", width=14,
+            self.bar2, textvariable=self.source_var, state="readonly", width=13,
             values=[self._source_label_by_name[s] for s in SOURCES],
-            font=("Microsoft YaHei", 9))
-        self.source_btn.pack(side="left", padx=2, pady=3)
+            font=(FONT, 9))
+        self.source_btn.pack(side="left", padx=2, pady=4)
         self.source_btn.bind("<<ComboboxSelected>>", self._on_source_pick)
-        self.hint_lbl = tk.Label(bar2, text="", fg=FG_PARTIAL, bg=BG,
-                                 font=("Microsoft YaHei", 9))
+        self.eng_cap = tk.Label(self.bar2, text="引擎", fg=p["fg_muted"], bg=p["surface"],
+                                font=(FONT, 9))
+        self.eng_cap.pack(side="left", padx=(10, 2))
+        # 识别引擎切换：下拉菜单，常驻显示当前引擎。
+        # 采集中禁用（识别器正被采集线程调用，换掉会撕裂状态）。
+        # 注意：下拉框的值是**展示标签**（Vosk / SenseVoice），
+        # 与内部引擎名（vosk / sensevoice）一一映射，绝不能混用——
+        # 混用会让初值不在选项列表里，tkinter 下拉框会显示成空。
+        self.engine_var = tk.StringVar(
+            value=ENGINES.get(self.t.engine, (self.t.engine, ""))[0])
+        self.engine_btn = ttk.Combobox(
+            self.bar2, textvariable=self.engine_var, state="readonly", width=12,
+            values=[ENGINES.get(e, (e, ""))[0] for e in ENGINES],
+            font=(FONT, 9))
+        self.engine_btn.pack(side="left", padx=2, pady=4)
+        self.engine_btn.bind("<<ComboboxSelected>>", self._on_engine_pick)
+        self._engine_name_by_label = {
+            ENGINES[e][0]: e for e in ENGINES
+        }
+        self._engine_label_by_name = {e: ENGINES[e][0] for e in ENGINES}
+        self.hint_lbl = tk.Label(self.bar2, text="", fg=p["fg_dim"], bg=p["surface"],
+                                 font=(FONT, 9))
         self.hint_lbl.pack(side="left", padx=10)
-        self.tr_btn = tk.Button(bar2, text="", command=self._toggle_translate,
-                                relief="flat", font=("Microsoft YaHei", 9, "bold"),
+        # 右侧操作区：翻译开关 → 重识别 → 打开目录 → 清屏 → 开始/停止
+        self.tr_btn = tk.Button(self.bar2, text="", command=self._toggle_translate,
+                                relief="flat", font=(FONT, 9, "bold"),
                                 padx=12, cursor="hand2")
-        self.tr_btn.pack(side="right", padx=8, pady=3)
+        self.tr_btn.pack(side="right", padx=(4, 12), pady=3)
+        self.rs_btn = tk.Button(self.bar2, text="重识别", command=self._rescore,
+                                bg=p["btn_bg"], fg=p["btn_fg"], relief="flat",
+                                font=(FONT, 9, "italic"), cursor="hand2")
+        self.rs_btn.pack(side="right", padx=3, pady=4)
+        self.dir_btn = tk.Button(self.bar2, text="打开目录", command=self._open_dir,
+                                 bg=p["btn_bg"], fg=p["btn_fg"], relief="flat",
+                                 font=(FONT, 9), cursor="hand2")
+        self.dir_btn.pack(side="right", padx=3, pady=4)
+        # 清屏：只清除界面显示，不影响已落盘的 MD 文档
+        self.clear_btn = tk.Button(self.bar2, text="清屏", command=self._clear_screen,
+                                   bg=p["btn_bg"], fg=p["btn_fg"], relief="flat",
+                                   font=(FONT, 9), cursor="hand2")
+        self.clear_btn.pack(side="right", padx=3, pady=4)
+        self.btn = tk.Button(self.bar2, text="▶ 开始", command=self._toggle,
+                             bg=p["primary"], fg="#ffffff", relief="flat",
+                             font=(FONT, 10, "bold"), padx=14, cursor="hand2")
+        self.btn.pack(side="right", padx=6, pady=4)
         self._refresh_tr_button()
-        for w in (bar2, self.hint_lbl):
+        for w in (self.bar2, self.hint_lbl):
             w.bind("<ButtonPress-1>", self._press)
             w.bind("<B1-Motion>", self._motion)
 
-        self.partial_lbl = tk.Label(self.root, text="", fg=FG_PARTIAL, bg=BG,
-                                    font=("Microsoft YaHei", self.cfg.ui.font_size - 1, "italic"),
-                                    anchor="w", padx=10)
+        self.sep2 = tk.Frame(self.root, height=1, bg=p["border"])
+        self.sep2.pack(fill="x", side="top")
+
+        # ---- 第 3 层：字幕区 ----
+        self.partial_lbl = tk.Label(self.root, text="", fg=p["fg_dim"], bg=p["bg"],
+                                    font=(FONT, self.cfg.ui.font_size - 1, "italic"),
+                                    anchor="w", padx=12)
         self.partial_lbl.pack(fill="x", side="top")
 
-        self.text = tk.Text(self.root, bg=BG, fg=FG_ORIG, bd=0, relief="flat",
-                            font=("Microsoft YaHei", self.cfg.ui.font_size),
-                            wrap="word", state="disabled", padx=10, pady=4,
+        self.text = tk.Text(self.root, bg=p["bg"], fg=p["fg"], bd=0, relief="flat",
+                            font=(FONT, self.cfg.ui.font_size),
+                            wrap="word", state="disabled", padx=12, pady=4,
                             spacing1=2, spacing3=3)
         self.text.pack(fill="both", expand=True, side="top")
-        self.text.tag_config("orig", foreground=FG_ORIG)
-        self.text.tag_config("trans", foreground=FG_TRANS, font=("Microsoft YaHei", self.cfg.ui.font_size, "bold"))
-        self.text.tag_config("err", foreground="#f85149")
-        self.text.tag_config("note", foreground="#d29922")
+        self.text.tag_config("orig", foreground=p["fg"])
+        self.text.tag_config("trans", foreground=p["trans"],
+                             font=(FONT, self.cfg.ui.font_size, "bold"))
+        self.text.tag_config("err", foreground=p["err"])
+        self.text.tag_config("note", foreground=p["warn"])
 
         # 中央「开始」引导层：未点击开始前盖在字幕区上方，明确告知需手动启动
-        self.start_overlay = tk.Frame(self.root, bg=BG)
+        self.start_overlay = tk.Frame(self.root, bg=p["bg"])
         self.start_overlay.place(relx=0.5, rely=0.5, anchor="center")
-        tk.Label(self.start_overlay, text="点击「开始」后开始监听系统音频",
-                 fg="#8b949e", bg=BG, font=("Microsoft YaHei", 10)).pack(pady=(0, 8))
-        tk.Button(self.start_overlay, text="▶  开始", command=self._toggle, bg="#238636",
-                  fg="#ffffff", relief="flat", activebackground="#2ea043",
-                  font=("Microsoft YaHei", 14, "bold"), padx=30, pady=10,
-                  cursor="hand2").pack()
+        self.start_tip = tk.Label(self.start_overlay, text="点击「开始」后开始监听音频",
+                                  fg=p["fg_dim"], bg=p["bg"], font=(FONT, 10))
+        self.start_tip.pack(pady=(0, 8))
+        self.start_big = tk.Button(self.start_overlay, text="▶  开始", command=self._toggle,
+                                   bg=p["primary"], fg="#ffffff", relief="flat",
+                                   activebackground=p["primary_active"],
+                                   font=(FONT, 13, "bold"), padx=30, pady=10,
+                                   cursor="hand2")
+        self.start_big.pack()
+
+        # side="bottom" 时先 pack 的贴最底边：底栏最底、分隔线压在其上方
+        self.bottom = tk.Frame(self.root, bg=p["surface2"], height=24)
+        self.bottom.pack(fill="x", side="bottom")
+        self.bottom.pack_propagate(False)
+        self.session_lbl = tk.Label(self.bottom, text="", fg=p["fg_muted"],
+                                    bg=p["surface2"], font=(FONT_MONO, 8), anchor="w")
+        self.session_lbl.pack(side="left", padx=10)
+        self.tip_lbl = tk.Label(self.bottom, text="Esc 退出 · 拖动顶栏移动窗口",
+                                fg=p["fg_muted"], bg=p["surface2"], font=(FONT, 8))
+        self.tip_lbl.pack(side="right", padx=10)
+
+        self.sep3 = tk.Frame(self.root, height=1, bg=p["border"])
+        self.sep3.pack(fill="x", side="bottom")
 
     # ---------------- 交互 ----------------
 
@@ -260,11 +440,13 @@ class SubtitleWindow:
     def _refresh_tr_button(self) -> None:
         """按钮与徽标严格反映当前开关状态，不留显示/实际不一致的中间态。"""
         on = bool(self.t.translate_on)
+        p = self._p()
         try:
             self.tr_btn.config(
                 text="翻译：开" if on else "翻译：关",
-                bg="#238636" if on else "#30363d",
-                fg="#ffffff" if on else "#c9d1d9")
+                bg=p["primary"] if on else p["btn_bg"],
+                fg="#ffffff" if on else p["btn_fg"],
+                activebackground=p["primary_active"] if on else p["btn_active"])
             self.hint_lbl.config(
                 text=("实时翻译已开启" if on else "仅显示识别文字，不发送翻译请求"))
         except Exception:  # noqa: BLE001
@@ -273,10 +455,11 @@ class SubtitleWindow:
 
     def _refresh_tr_badge(self) -> None:
         """后端可用性 + 用户开关 两个维度合成顶部徽标。"""
+        p = self._p()
         on = bool(self.t.translate_on) and self._tr_ok and self.t.translator.enabled
         try:
             self.tr_lbl.config(text="翻译已就绪" if on else "仅转写",
-                               fg="#3fb950" if on else "#d29922")
+                               fg=p["success"] if on else p["warn"])
         except Exception:  # noqa: BLE001
             pass
 
@@ -350,6 +533,15 @@ class SubtitleWindow:
             self._started_once = True
             self._hide_start_overlay()
             self._set_state("running")
+            self._refresh_session_label()
+
+    def _refresh_session_label(self) -> None:
+        """底栏显示本场会话的输出目录（录音/纪要落在这里）。"""
+        sd = self.t.session_dir
+        try:
+            self.session_lbl.config(text=f"📁 {sd}" if sd else "")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _hide_start_overlay(self) -> None:
         try:
@@ -359,20 +551,32 @@ class SubtitleWindow:
 
     def _set_state(self, state: str) -> None:
         """统一刷新状态标签与按钮文案。"""
+        self._last_state = state
+        p = self._p()
         # 采集中禁止切换识别引擎与音频源（都在被采集线程占用）
         selectable = state != "running"
         self._set_engine_selectable(selectable)
         if not self._source_switching:
             self._set_source_selectable(selectable)
-        if state == "running":
-            self.status.config(text="● 采集中", fg="#3fb950")
-            self.btn.config(text="■ 停止", bg="#da3633")
-        elif state == "summarizing":
-            self.status.config(text="● 总结中…", fg="#d29922")
-            self.btn.config(text="▶ 开始", bg="#238636")
-        else:
-            self.status.config(text="● 已停止", fg="#f85149")
-            self.btn.config(text="▶ 开始", bg="#238636")
+        try:
+            if state == "running":
+                self.status.config(text="● 采集中", fg=p["success"])
+                self.btn.config(text="■ 停止", bg=p["stop"],
+                                activebackground=p["stop"])
+            elif state == "summarizing":
+                self.status.config(text="● 总结中…", fg=p["warn"])
+                self.btn.config(text="▶ 开始", bg=p["primary"],
+                                activebackground=p["primary_active"])
+            else:
+                # init（尚未开过场）与 stopped 用不同色阶区分
+                if state == "init":
+                    self.status.config(text="● 待开始", fg=p["fg_dim"])
+                else:
+                    self.status.config(text="● 已停止", fg=p["err"])
+                self.btn.config(text="▶ 开始", bg=p["primary"],
+                                activebackground=p["primary_active"])
+        except Exception:  # noqa: BLE001
+            pass
 
     def _clear_screen(self) -> None:
         """清屏：只清除字幕窗内的显示内容。
@@ -448,14 +652,14 @@ class SubtitleWindow:
         另处理"已点停止但总结仍在跑"的情况。
         """
         if self.t.running:
-            self.status.config(text="● 总结中…", fg="#d29922")
+            self.status.config(text="● 总结中…", fg=self._p()["warn"])
             self.root.update_idletasks()
             self.root.update()
             self.t.stop(wait_summary=True)
         else:
             # 已停止但总结线程可能仍在跑（守护线程会随进程被杀）
             if not self.t.wait_for_summary():
-                self.status.config(text="● 等待总结…", fg="#d29922")
+                self.status.config(text="● 等待总结…", fg=self._p()["warn"])
                 self.root.update_idletasks()
                 self.root.update()
                 self.t.wait_for_summary()
@@ -463,25 +667,26 @@ class SubtitleWindow:
 
     # ---------------- 总结预览窗口 ----------------
     def _show_summary(self, md: str) -> None:
+        p = self._p()
         win = tk.Toplevel(self.root)
         win.title("会议总结")
         win.geometry("760x620+140+80")
-        win.configure(bg=BG)
+        win.configure(bg=p["surface"])
         win.transient(self.root)
 
-        head = tk.Frame(win, bg=BG)
+        head = tk.Frame(win, bg=p["surface"])
         head.pack(fill="x", side="top", padx=10, pady=(8, 4))
-        tk.Label(head, text="会议总结（已写入 transcript.md）", fg=FG_ACCENT,
-                 bg=BG, font=("Microsoft YaHei", 11, "bold")).pack(side="left")
+        tk.Label(head, text="会议总结（已写入 transcript.md）", fg=p["accent"],
+                 bg=p["surface"], font=(FONT, 11, "bold")).pack(side="left")
         tk.Button(head, text="复制全文", command=lambda: self._copy(md, win),
-                  bg="#30363d", fg="#c9d1d9", relief="flat",
-                  font=("Microsoft YaHei", 9), cursor="hand2").pack(side="right", padx=3)
-        tk.Button(head, text="打开目录", command=self._open_dir, bg="#30363d",
-                  fg="#c9d1d9", relief="flat",
-                  font=("Microsoft YaHei", 9), cursor="hand2").pack(side="right", padx=3)
+                  bg=p["btn_bg"], fg=p["btn_fg"], relief="flat",
+                  font=(FONT, 9), cursor="hand2").pack(side="right", padx=3)
+        tk.Button(head, text="打开目录", command=self._open_dir, bg=p["btn_bg"],
+                  fg=p["btn_fg"], relief="flat",
+                  font=(FONT, 9), cursor="hand2").pack(side="right", padx=3)
 
-        box = tk.Text(win, bg=BG, fg=FG_ORIG, bd=0, relief="flat",
-                      font=("Microsoft YaHei", 11), wrap="word", padx=12, pady=8,
+        box = tk.Text(win, bg=p["surface"], fg=p["fg"], bd=0, relief="flat",
+                      font=(FONT, 11), wrap="word", padx=12, pady=8,
                       spacing1=3, spacing3=3)
         sb = tk.Scrollbar(win, orient="vertical", command=box.yview)
         box.configure(yscrollcommand=sb.set)
