@@ -46,6 +46,9 @@ def main() -> int:
     cfg = load_config(default_config_path(ROOT))
     cfg.translate.enabled = False
     cfg.asr.engine = "vosk"
+    # 本测试只验证「引擎切换」，显式关掉 Vosk 双模型路由，
+    # 让 build_asr("vosk") 稳定返回单模型 VoskASR。
+    cfg.asr.alt_model_dir = ""
 
     print("==== 引擎切换验证 ====")
 

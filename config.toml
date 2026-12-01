@@ -12,15 +12,35 @@
 sample_rate = 16000        # 采集采样率（识别模型要求 16 kHz）
 chunk_ms = 100             # 每次读取的帧长（毫秒）
 save_audio = true          # 是否同时落盘 meeting.wav 供事后校正（16 kHz/16 bit/单声道 ≈ 115 MB/小时）
-reconnect_attempts = 5     # 耳机拔插/默认设备切换导致环录中断后的自动重连次数
+reconnect_attempts = 5     # 耳机拔插/默认设备切换导致采集中断后的自动重连次数
 reconnect_delay = 3.0      # 每次重连间隔秒数
+# 采集源：
+#   "loopback"   = 系统输出环录（线上会议/本地播放，默认）
+#   "microphone" = 麦克风（线下会议、现场发言等电脑外部声音）
+#   "both"       = 两路同时采集并混音（既听远端也听本地；注意麦克风可能拾到扬声器回声）
+# 字幕窗第二行也有同款下拉框，可运行时切换（采集中禁用）；
+# 命令行可用 --source microphone / both 临时覆盖。
+source = "loopback"
+microphone_id = ""         # 留空=系统默认麦克风；用 python run.py --list-devices 查 id
+mic_gain = 1.6             # "both" 模式下麦克风增益补偿（麦克风电平通常低于环录）
+loopback_gain = 1.0        # "both" 模式下系统声音增益
 
 [asr]
 engine = "vosk"            # 识别引擎："vosk"=流式逐词（默认） | "sensevoice"=块级整句（更准、断句更快）
 lib_dir = "models/lib"     # 识别引擎运行时（libvosk.dll 及依赖）所在目录
 model_dir = "models/vosk-model-small-en-us-0.15"   # 英文会议用英文模型
-source_lang = "en"         # 会议发言语言：en | zh
+source_lang = "en"         # 会议发言语言：en | zh（作为自动识别失败时的兜底）
 partial_interval = 0.3     # 中间结果刷新间隔（秒）
+# ---- 自动识别中文 / 英文 ----
+# true = 自动判定每句语种，并据此自动切换互译方向（中→英 / 英→中）。
+#   · SenseVoice：用 language="auto"，模型输出 <|zh|>/<|en|> 标签，声学级判定，推荐。
+#   · Vosk：单语模型无法自动切语种；配置 alt_model_dir 后会启用「中英双模型并行
+#     解码 + 特征挑选」的启发式路由（准确率有限，中英混说建议用 SenseVoice）。
+# 未配置 alt_model_dir 时 Vosk 退化为「按文本猜语种」，只影响徽标与翻译方向，
+# 不会改变识别结果本身。
+auto_lang = true
+alt_model_dir = ""         # 第二语种 Vosk 模型目录；例如 "models/vosk-model-small-cn"（留空=单模型）
+sv_lang = "auto"           # auto_lang=true 时传给 SenseVoice 的 language（auto/zh/en/ja/ko/yue）
 # SenseVoice 引擎参数（engine="sensevoice" 时生效；先跑 python scripts/download_sensevoice.py）
 sv_model_dir = "models/sensevoice-small"   # SenseVoiceSmall（ModelScope 向下已含 onnx）
 sv_vad_dir = "models/fsmn-vad"             # Fsmn-VAD 流式切句（停顿处断块，避免把词切一半）
@@ -34,6 +54,14 @@ sv_textnorm = "woitn"      # "woitn"=保留原文本（推荐）| "withitn"=数�
 
 [translate]
 enabled = true
+# ---- 按需翻译 ----
+# false（默认）= 启动后不翻译，只显示/落盘识别文字；点界面「翻译：关」按钮
+#   或命令行 --translate 才开启。关闭时完全不发翻译请求，也不会触发降级提示。
+# true = 启动即翻译（旧行为）。
+start_on = false
+# 自动中英互译：识别到的语种若与 target_lang 相同，则自动翻到对侧。
+# 例：target_lang="zh" 时，英文→中文、中文→英文。关闭则为纯单向翻译。
+auto_direction = true
 backend = "openai_compatible"      # openai_compatible | none（none = 仅转写不翻译）
 
 # 任意 OpenAI 兼容端点（自建网关、云厂商、聚合服务均可）。

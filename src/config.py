@@ -13,6 +13,11 @@ class AudioCfg:
     save_audio: bool = True
     reconnect_attempts: int = 5      # 设备断开（拔耳机/切默认设备）后自动重连次数
     reconnect_delay: float = 3.0     # 每次重连等待秒数
+    # 采集源："loopback"=系统输出环录 | "microphone"=麦克风 | "both"=两路混音
+    source: str = "loopback"
+    microphone_id: str = ""          # 留空=系统默认麦克风
+    mic_gain: float = 1.6            # "both" 模式下麦克风增益补偿
+    loopback_gain: float = 1.0       # "both" 模式下系统声音增益
 
 
 @dataclass
@@ -22,9 +27,14 @@ class AsrCfg:
     model_dir: str = "models/vosk-model-small-cn-0.22"
     source_lang: str = "zh"
     partial_interval: float = 0.3
+    # 自动中英识别：SenseVoice 走 language="auto"（模型级语种标签）；
+    # Vosk 需配置 alt_model_dir 才会启用双模型路由（启发式，见 asr.py 注释）。
+    auto_lang: bool = True
+    alt_model_dir: str = ""       # Vosk 第二语种模型目录（留空=单模型）
     # sensevoice 专属参数
     sv_model_dir: str = "models/sensevoice-small"
     sv_vad_dir: str = "models/fsmn-vad"
+    sv_lang: str = "auto"         # auto_lang=true 时传给 SenseVoice 的 language
     sv_threads: int = 4           # ONNX 推理线程数
     sv_max_block_s: float = 6.0   # 单块最长秒数：超长强制断句（不等停顿）
     sv_textnorm: str = "woitn"    # 只认 "woitn"（原样，默认）| "withitn"（数字规范化）
@@ -47,6 +57,12 @@ class BackendCfg:
 @dataclass
 class TranslateCfg:
     enabled: bool = True
+    # 按需翻译：默认**关闭**。用户点「翻译」按钮开启后才发翻译请求；
+    # 关闭时只显示并落盘识别原文，不产生译文行，也不触发任何降级提示。
+    start_on: bool = False
+    # 中英自动互译：识别语种与配置目标语言相同时自动翻到对侧
+    # （如配置 target_lang=zh，识别到中文则翻成英文）。关闭=纯单向。
+    auto_direction: bool = True
     backend: str = "openai_compatible"
     base_url: str = "http://localhost:11434/v1"
     api_key: str = "ollama"

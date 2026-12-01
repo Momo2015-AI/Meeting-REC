@@ -1,7 +1,7 @@
 """会议转写编排：音频采集 → Vosk 流式识别 → LLM 翻译 → 双语纪要落盘 + 事件分发。
 
 线程模型：
-- capture 线程：LoopbackCapture 回调产出 PCM；
+- capture 线程：AudioCapture 回调产出 PCM（系统环录 / 麦克风 / 两路混音）；
 - transcriber 线程：accept/final 识别（Vosk 调用均在此线程），落盘原文；
 - translate 线程：独立消费待译队列，翻译完成后补写译文并发事件（不阻塞识别）；
 - 消费方：UI 主线程或控制台，通过 self.events 队列获取 partial/final/trans/status/error。
@@ -12,6 +12,10 @@
 - ("final", 时间戳, 原文, 句序号)
 - ("trans", 时间戳, 译文, 句序号)
 - ("error", 描述)
+- ("lang", 检测语种, 目标语种, 源语种中文名, 目标语种中文名)  # 逐句自动判定
+- ("trswitch", bool)          # 用户按需翻译开关变化
+- ("source", 音源, 设备名)     # 音频源切换成功
+- ("note", 描述, silent?) / ("route", ...) / ("trstatus", ...) / ("preflight", ...)
 
 句序号用于把异步返回的译文精确绑定回原文句（同一秒内可能有多句，
 仅靠时间戳无法可靠配对）。
@@ -26,8 +30,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from .asr import VoskASR
-from .capture import LoopbackCapture
+from .asr import BilingualVoskASR, VoskASR
+from .capture import SOURCES, AudioCapture
+from .lang import (detect_lang, effective_target, lang_label,
+                   normalize_engine_lang, source_for_prompt)
 from .translate import Backend, Translator
 
 
@@ -39,26 +45,57 @@ def build_asr(cfg, engine: str):
 
     - "vosk"       → 流式逐词（libvosk.dll，无 Python ABI 约束）
     - "sensevoice" → 块级整句（funasr-onnx，需 Python ≤ 3.13）
+
+    自动语种识别：
+    - SenseVoice 用 ``language="auto"``，模型本身输出 <|zh|>/<|en|> 标签；
+    - Vosk 是单语模型，仅在配置了 ``asr.alt_model_dir`` 且两套模型都在时
+      启用 ``BilingualVoskASR`` 双模型路由（启发式，见 asr.py 注释）。
     """
     engine = (engine or "vosk").strip().lower()
+    auto = bool(getattr(cfg.asr, "auto_lang", True))
     if engine == "sensevoice":
         # 懒导入：engine=vosk 时不背 onnx 依赖
         from .asr_sensevoice import SenseVoiceStream
 
+        lang = (str(getattr(cfg.asr, "sv_lang", "auto") or "auto")
+                if auto else str(getattr(cfg.asr, "source_lang", "zh")))
         return SenseVoiceStream(
             cfg.resolve(cfg.asr.sv_model_dir),
             cfg.resolve(cfg.asr.sv_vad_dir),
             sample_rate=cfg.audio.sample_rate,
             threads=cfg.asr.sv_threads,
-            lang=cfg.asr.source_lang,
+            lang=lang,
             max_block_s=cfg.asr.sv_max_block_s,
             textnorm=cfg.asr.sv_textnorm,
         )
-    return VoskASR(
-        str(cfg.resolve(cfg.asr.lib_dir)),
-        str(cfg.resolve(cfg.asr.model_dir)),
-        cfg.audio.sample_rate,
-    )
+    lib = str(cfg.resolve(cfg.asr.lib_dir))
+    primary = str(cfg.resolve(cfg.asr.model_dir))
+    alt = str(getattr(cfg.asr, "alt_model_dir", "") or "").strip()
+    if auto and alt:
+        alt_path = str(cfg.resolve(alt))
+        if Path(primary).is_dir() and Path(alt_path).is_dir():
+            # 两个目录谁是中文、谁是英文不能靠先后顺序猜：
+            # 有人以英文模型为主、中文为备，也有人反过来。
+            # 先按目录名判定，判不出再用 source_lang 兜底。
+            def _kind(p: str) -> str:
+                low = Path(p).name.lower()
+                if any(k in low for k in ("cn", "zh", "chinese", "mandarin")):
+                    return "zh"
+                if any(k in low for k in ("en-us", "en_us", "en-gb", "english")):
+                    return "en"
+                return ""
+
+            kp, ka = _kind(primary), _kind(alt_path)
+            if (kp, ka) == ("zh", "") or ka == "en" or kp == "zh":
+                zh_dir, en_dir = primary, alt_path
+            elif kp == "en" or ka == "zh":
+                zh_dir, en_dir = alt_path, primary
+            elif str(getattr(cfg.asr, "source_lang", "")).lower().startswith("zh"):
+                zh_dir, en_dir = primary, alt_path
+            else:
+                zh_dir, en_dir = alt_path, primary
+            return BilingualVoskASR(lib, zh_dir, en_dir, cfg.audio.sample_rate)
+    return VoskASR(lib, primary, cfg.audio.sample_rate)
 
 
 class MeetingTranscriber:
@@ -101,10 +138,20 @@ class MeetingTranscriber:
         self.translator.route_sink = self._on_route_change
         # 翻译被停用 → 徽标转为「仅转写」
         self.translator.status_sink = self._on_translator_status
-        # 采集器延迟创建：只有用户点「开始」后才真正打开系统音频设备。
+        # 采集器延迟创建：只有用户点「开始」后才真正打开音频设备。
         # pcm_source 注入（测试用）优先，此时完全不需要真实设备。
         self._pcm_source = pcm_source
-        self._capture: Optional[LoopbackCapture] = None
+        self._capture: Optional[AudioCapture] = None
+        # 用户级翻译开关：默认关闭（按需翻译）。与 translator.enabled
+        # 严格区分——后者表示「后端是否可用」，前者表示「用户当前要不要译」。
+        self.translate_on = bool(getattr(cfg.translate, "start_on", False)) \
+            and self.translator.enabled
+        # 当前采集源：loopback / microphone / both
+        src = str(getattr(cfg.audio, "source", "loopback") or "loopback").lower()
+        self.audio_source = src if src in SOURCES else "loopback"
+        # 会话语种状态（逐句更新，UI 徽标与文档头部都读它）
+        self.current_lang = ""
+        self.current_target = cfg.translate.target_lang
         self._stop = threading.Event()
         self._active = False
         self._thread: Optional[threading.Thread] = None
@@ -143,6 +190,55 @@ class MeetingTranscriber:
     def _on_translator_status(self, ok: bool, reason: str) -> None:
         """翻译可用性变化 → 事件流（UI 更新徽标）。"""
         self.events.put(("trstatus", ok, reason))
+
+    # ---------------- 用户开关：翻译 / 采集源 ----------------
+
+    def set_translate(self, on: bool) -> tuple[bool, str]:
+        """按需翻译开关。会议中途也可切换，不重启、不影响已落盘原文。
+
+        关闭时的语义是「从现在起不再翻译」：已入队但尚未翻的句子会被丢弃，
+        不会补翻历史句子；已写出的译文保持不变。
+        """
+        want = bool(on)
+        if want and not self.translator.enabled:
+            return False, "翻译后端未启用，无法开启翻译"
+        self.translate_on = want
+        self.events.put(("trswitch", want))
+        return True, "翻译已开启" if want else "翻译已关闭（仅显示识别文字）"
+
+    def switch_source(self, source: str) -> tuple[bool, str]:
+        """运行时切换音频采集源（采集中禁止，避免撕裂采集线程状态）。
+
+        会先尝试解析设备句柄：麦克风不存在/未授权时立即失败并保持原音源，
+        不会留下「显示是麦克风、实际还在环录」的不一致状态。
+        """
+        source = (source or "").strip().lower()
+        if source not in SOURCES:
+            return False, f"未知音频源：{source}"
+        if self.running:
+            return False, "采集中无法切换音频源，请先停止采集"
+        if source == self.audio_source:
+            return True, f"当前已是 {source} 音源"
+        probe = self._make_capture(source)
+        try:
+            name = probe.open()
+        except Exception as e:  # noqa: BLE001
+            return False, f"切换到 {source} 失败：{e}"
+        self.audio_source = source
+        self.cfg.audio.source = source
+        self.events.put(("source", source, name))
+        return True, f"已切换到 {source}（{name}）"
+
+    def _make_capture(self, source: str | None = None) -> AudioCapture:
+        """按当前配置构造采集器（采集循环与设备预检共用同一条路径）。"""
+        return AudioCapture(
+            sample_rate=self.cfg.audio.sample_rate,
+            chunk_ms=self.cfg.audio.chunk_ms,
+            source=source or self.audio_source,
+            microphone_id=getattr(self.cfg.audio, "microphone_id", "") or None,
+            mic_gain=float(getattr(self.cfg.audio, "mic_gain", 1.6) or 1.6),
+            loopback_gain=float(getattr(self.cfg.audio, "loopback_gain", 1.0) or 1.0),
+        )
 
     # ---------------- 引擎切换 ----------------
 
@@ -206,6 +302,9 @@ class MeetingTranscriber:
                 f.write(f"- 开始时间：{datetime.now():%Y-%m-%d %H:%M:%S}\n")
                 f.write(f"- 识别语言：{self.cfg.asr.source_lang} → 翻译目标："
                         f"{self.cfg.translate.target_lang}\n")
+                f.write(f"- 音频来源：{self.audio_source}"
+                        f"（{'自动中英识别已开启' if getattr(self.cfg.asr, 'auto_lang', True) else '固定语种'}）\n")
+                f.write(f"- 翻译开关：{'开启' if self.translate_on else '关闭（仅显示识别文字）'}\n")
                 f.write(f"- 识别引擎：{asr_engine}（"
                         f"{self.cfg.asr.model_dir if asr_engine != 'sensevoice' else self.cfg.asr.sv_model_dir}）\n")
                 f.write(f"- 翻译后端：{self.translate_status or '未探测'}\n")
@@ -450,7 +549,7 @@ class MeetingTranscriber:
             # 只报告，不终止：由下面的重连循环决定是否恢复（设备热拔插场景）
             self.events.put(("error", f"音频采集异常：{exc}"))
 
-        # 采集源：真实场景用 LoopbackCapture（阻塞式，stop() 时退出）；
+        # 采集源：真实场景用 AudioCapture（阻塞式，stop() 时退出）；
         # 测试场景可注入 pcm_source（约定为阻塞式，同样需在 stop 后返回）。
         if self._pcm_source is not None:
             self._pcm_source(on_pcm, on_error)
@@ -460,14 +559,12 @@ class MeetingTranscriber:
         delay = float(getattr(self.cfg.audio, "reconnect_delay", 3.0) or 3.0)
         attempt = 0
         while not self._stop.is_set():
-            # 每次重连都重新解析默认输出设备——耳机拔插后设备名/句柄都会变
-            self._capture = LoopbackCapture(
-                sample_rate=self.cfg.audio.sample_rate, chunk_ms=self.cfg.audio.chunk_ms
-            )
+            # 每次重连都重新解析设备——耳机/麦克风热拔插后句柄会变
+            self._capture = self._make_capture()
             try:
                 self._capture.start(on_pcm, on_error)
             except RuntimeError as e:
-                # 设备不可用（如没有输出设备）——提示后延时重试
+                # 设备不可用（如没有麦克风/输出设备）——提示后延时重试
                 self.events.put(("error", str(e)))
             self._capture = None
             if self._stop.is_set():
@@ -481,11 +578,32 @@ class MeetingTranscriber:
                              f"音频中断，{delay:.0f}s 后重连（{attempt}/{attempts}）…"))
             self._stop.wait(delay)   # 可被 stop() 立即打断
 
+    def _detect_lang(self, text: str) -> str:
+        """优先用识别引擎给出的声学层语种标签，取不到才回退到文本判定。"""
+        consume = getattr(self.asr, "consume_lang", None)
+        if consume is not None:
+            try:
+                eng = normalize_engine_lang(consume() or "")
+                if eng and eng != "unknown":
+                    return eng
+            except Exception:  # noqa: BLE001
+                pass
+        return detect_lang(text)
+
     def _on_final(self, text: str) -> None:
         now = datetime.now()
         ts = now.strftime("%H:%M:%S")
         self.stats["finals"] += 1
         seq = self.stats["finals"]
+        # 自动语种识别 → 决定这一句的互译方向（中→英 / 英→中）
+        detected = self._detect_lang(text)
+        auto_dir = bool(getattr(self.cfg.translate, "auto_direction", True))
+        target = effective_target(detected, self.cfg.translate.target_lang, auto_dir)
+        src_prompt = source_for_prompt(detected, self.cfg.asr.source_lang)
+        self.current_lang = detected
+        self.current_target = target
+        self.events.put(("lang", detected, target, lang_label(detected),
+                         lang_label(target)))
         # 先写原文并登记占位行号，译文到达后原地回填，保证一一对应
         with self._write_lock:
             with open(self.transcript_path, "a", encoding="utf-8") as f:
@@ -496,21 +614,48 @@ class MeetingTranscriber:
         n_ctx = int(getattr(self.cfg.translate, "context_sentences", 0) or 0)
         ctx = list(self._recent_finals[-n_ctx:]) if n_ctx > 0 else []
         self.events.put(("final", ts, text, seq))
-        if self.translator.enabled:
-            self._trans_q.put((ts, text, seq, ctx))
+        # 按需翻译：关闭时连队列都不进，不会发任何翻译请求、不产生译文行
+        if self.translator.enabled and self.translate_on:
+            self._trans_q.put((ts, text, seq, ctx, src_prompt, target))
         self._recent_finals.append(text)
         if len(self._recent_finals) > 8:
             self._recent_finals = self._recent_finals[-8:]
 
     # ---------------- 翻译线程 ----------------
+    @staticmethod
+    def _norm_trans_item(item: tuple, default_src: str, default_tgt: str) -> tuple:
+        """兼容旧 4 元组 (ts,text,seq,ctx) 与新 6 元组（追加 src/target）。
+
+        测试与历史脚本会直接往 _trans_q 里塞 4 元组，归一化后管线统一按
+        6 元组处理，避免为每个调用点做分支。
+        """
+        if len(item) >= 6:
+            return tuple(item[:6])
+        ts, text, seq, ctx = item[:4]
+        return ts, text, seq, ctx, default_src, default_tgt
+
     def _run_translate(self) -> None:
-        """翻译消费线程：支持批量凑批（batch_size/batch_wait），不阻塞识别。"""
+        """翻译消费线程：支持批量凑批（batch_size/batch_wait），不阻塞识别。
+
+        自动互译时，不同句子可能要翻向不同语种，因此凑批以
+        ``(源语言, 目标语言)`` 为分组键：不同方向的句子拆成不同请求，
+        绝不把「中译英」和「英译中」混进同一个 prompt。
+        """
         bsize = max(1, int(getattr(self.cfg.translate, "batch_size", 1) or 1))
         bwait = float(getattr(self.cfg.translate, "batch_wait", 0.4) or 0.0)
+        def_src = self.cfg.asr.source_lang
+        def_tgt = self.cfg.translate.target_lang
+        pending: tuple | None = None
         while True:
-            item = self._trans_q.get()
-            if item[0] == "__stop__":
+            raw = pending if pending is not None else self._trans_q.get()
+            pending = None
+            if raw[0] == "__stop__":
                 return
+            # 用户关闭翻译后，队列里尚未处理的句子一律丢弃（不补翻历史）
+            if not self.translate_on:
+                continue
+            item = self._norm_trans_item(raw, def_src, def_tgt)
+            key = (item[4], item[5])
             batch = [item]
             if bsize > 1:
                 # 短窗口内凑批：来句快（多人讨论）时合并请求省钱省时；
@@ -527,20 +672,25 @@ class MeetingTranscriber:
                     if nxt[0] == "__stop__":
                         self._trans_q.put(nxt)   # 挪到队尾，下一轮退出
                         break
-                    batch.append(nxt)
+                    n = self._norm_trans_item(nxt, def_src, def_tgt)
+                    if (n[4], n[5]) != key:
+                        pending = n             # 方向不同 → 留到下一轮单独成批
+                        break
+                    batch.append(n)
             texts = [b[1] for b in batch]
             ctxs = [b[3] for b in batch]
+            src, tgt = key
             try:
                 if len(texts) == 1:
                     trans_list = [self.translator.translate(
-                        texts[0], self.cfg.asr.source_lang, ctxs[0])]
+                        texts[0], src, ctxs[0], tgt)]
                 else:
                     trans_list = self.translator.translate_batch(
-                        texts, self.cfg.asr.source_lang, ctxs)
+                        texts, src, ctxs, tgt)
             except Exception as e:  # noqa: BLE001
                 self.events.put(("error", f"翻译失败：{e}"))
                 continue
-            for (ts, _text, seq, _ctx), trans in zip(batch, trans_list):
+            for (ts, _text, seq, _ctx, _src, _tgt), trans in zip(batch, trans_list):
                 if not trans:
                     continue
                 self.stats["translated"] += 1

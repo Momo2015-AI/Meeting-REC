@@ -521,19 +521,24 @@ class Translator:
     )
 
     def translate(self, text: str, source_lang: str = "",
-                  context: Optional[list[str]] = None) -> str:
+                  context: Optional[list[str]] = None,
+                  target_lang: Optional[str] = None) -> str:
         """翻译单句。失败时按「后端 → 模型」两级回退链降级重试。
 
         context 为本句之前同场会议的最近几句原文，仅供模型理解上下文
         （统一术语、正确指代），不要求翻译输出。
+        target_lang 为本句单独指定的目标语言；留空用 self.target_lang。
+        自动中英互译时，不同句子可能要翻向不同语种，必须能逐句覆盖。
         """
         if not self.enabled or not text or not text.strip():
             return ""
-        trans = self._translate_with_chain([text], source_lang, [context or []])
+        trans = self._translate_with_chain([text], source_lang, [context or []],
+                                           target_lang=target_lang)
         return trans[0] if trans else ""
 
     def translate_batch(self, texts: list[str], source_lang: str = "",
-                        contexts: Optional[list[list[str]]] = None) -> list[str]:
+                        contexts: Optional[list[list[str]]] = None,
+                        target_lang: Optional[str] = None) -> list[str]:
         """批量翻译几句。返回与输入等长的译文列表，失败项为空串。
 
         合并一次请求可显著省时省额度；解析失败或漏行时，失败句自动
@@ -543,11 +548,12 @@ class Translator:
             return ["" for _ in texts]
         texts = [t for t in texts]  # 防御性拷贝
         ctxs = contexts or [[] for _ in texts]
-        trans = self._translate_with_chain(texts, source_lang, ctxs)
+        trans = self._translate_with_chain(texts, source_lang, ctxs,
+                                           target_lang=target_lang)
         # 有漏行的句子逐句重试（走各自上下文的单句链路）
         for i, (t, out) in enumerate(zip(texts, trans)):
             if not out.strip() and t.strip():
-                trans[i] = self.translate(t, source_lang, ctxs[i])
+                trans[i] = self.translate(t, source_lang, ctxs[i], target_lang)
         return trans
 
     def _build_user_content(self, src_name: str, tgt_name: str,
@@ -574,10 +580,12 @@ class Translator:
         return f"{head}请将以下{src_name}会议发言翻译为{tgt_name}，只输出译文：\n{body}"
 
     def _translate_with_chain(self, texts: list[str], source_lang: str,
-                              ctxs: list[list[str]]) -> list[str]:
+                              ctxs: list[list[str]],
+                              target_lang: Optional[str] = None) -> list[str]:
         """一次批量请求 + 完整「后端 → 模型」回退链。返回与 texts 等长结果。"""
         src_name = _LANG_NAME.get(source_lang, source_lang or "原文")
-        tgt_name = _LANG_NAME.get(self.target_lang, self.target_lang)
+        tgt = target_lang or self.target_lang
+        tgt_name = _LANG_NAME.get(tgt, tgt)
         backends = self._backend_chain()
         last_err = ""
         # 主后端熔断后，定期放行一次让它自愈（额度恢复后自动切回）

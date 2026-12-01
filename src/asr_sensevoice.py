@@ -37,6 +37,9 @@ from typing import Optional
 import numpy as np
 
 _TAG_RE = re.compile(r"<\|[^|<>]*\|>")
+# SenseVoice language="auto" 会在结果开头带上 <|zh|> / <|en|> 等标签。
+# 这是**声学层**判定，比从文本猜语种可靠得多，必须单独提取后再剥标签。
+_LANG_TAG_RE = re.compile(r"<\|(zh|en|ja|ko|yue|nospeech)\|>", re.I)
 _LANGS = ("auto", "zh", "en", "ja", "ko", "yue", "nospeech")
 
 
@@ -88,6 +91,9 @@ class SenseVoiceStream:
         self._segq: list[tuple[int, int]] = []
         # 已识别但尚未被取走的整句文本
         self._pending: list[str] = []
+        # 与 _pending **一一对应**的语种标签（language="auto" 时由模型给出）
+        self._langq: list[str] = []
+        self._last_lang = ""
 
     # ---------------- 对外接口（与 VoskASR 相同） ----------------
 
@@ -127,6 +133,19 @@ class SenseVoiceStream:
             out, self._pending = self._pending, []
             return out
 
+    def consume_lang(self) -> str:
+        """取走最近一句的模型级语种标签（与 drain/accept 的出句顺序一致）。
+
+        无标签时返回空串，上层会回退到文本级 ``detect_lang()``。
+        """
+        with self._lock:
+            return self._langq.pop(0) if self._langq else ""
+
+    @property
+    def last_lang(self) -> str:
+        """最近一次识别到的语种（只读，供 UI/日志展示）。"""
+        return self._last_lang
+
     def reset(self) -> None:
         with self._lock:
             self._pd = {}
@@ -134,6 +153,8 @@ class SenseVoiceStream:
             self._start_ms = -1
             self._segq.clear()
             self._pending.clear()
+            self._langq.clear()
+            self._last_lang = ""
 
     def close(self) -> None:
         pass
@@ -171,7 +192,11 @@ class SenseVoiceStream:
         """把待处理分段逐个识别成整句（识别期间可能再产生新分段）。"""
         while self._segq:
             start_ms, end_ms = self._segq.pop(0)
-            self._pending.append(self._emit(start_ms, end_ms))
+            text, lang = self._emit(start_ms, end_ms)
+            self._pending.append(text)
+            self._langq.append(lang)
+            if lang:
+                self._last_lang = lang
 
     def _vad_step(self, chunk: np.ndarray, is_final: bool) -> list[tuple[int, int]]:
         """喂一段波形；返回本次闭合的分段列表。
@@ -204,24 +229,31 @@ class SenseVoiceStream:
                     segs.append((start if start > 0 else 0, b))
         return segs
 
-    def _emit(self, start_ms: int, end_ms: int) -> str:
-        """切出 [start_ms, end_ms] 语音段送识别，并切纪元。"""
+    def _emit(self, start_ms: int, end_ms: int) -> tuple[str, str]:
+        """切出 [start_ms, end_ms] 语音段送识别，并切纪元。
+
+        返回 (文本, 模型级语种标签)。语种从结果里的 ``<|zh|>`` 等标签提取，
+        未指定 language="auto" 时模型仍会带标签，因此同样可用。
+        """
         begin = int(start_ms * 16)
         end = min(int(end_ms * 16), self._buf.shape[0])
-        text = ""
+        text, lang = "", ""
         if end - begin >= self._min_block:
             seg = self._buf[begin:end]
             try:
                 # 注意：funasr_onnx 只接受裸 ndarray / 文件路径；包成 list 会走文件分支
                 res = self._asr(np.ascontiguousarray(seg),
                                 language=self._lang, textnorm=self._textnorm)
-                text = _TAG_RE.sub("", str(res[0]).strip()) if res else ""
+                raw = str(res[0]).strip() if res else ""
+                m = _LANG_TAG_RE.search(raw)
+                lang = m.group(1).lower() if m else ""
+                text = _TAG_RE.sub("", raw).strip()
             except Exception:  # noqa: BLE001
-                text = ""
+                text, lang = "", ""
         # 纪元切换：断点之后的残留音频带入下一纪元（尾部静音通常几十~几百毫秒，
         # 必须保留——VAD 需要它来确认"下一句还没开始"）。
         self._segq.extend(self._reset_epoch(end, keep_tail=True))
-        return text
+        return text, lang
 
     def _reset_epoch(self, cut_samples: int, keep_tail: bool) -> list[tuple[int, int]]:
         """重建评分器；keep_tail 时把断点后的残留音频带入下一纪元。

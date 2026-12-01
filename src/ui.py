@@ -1,4 +1,7 @@
-"""tkinter 置顶悬浮双语字幕窗（暗色半透明，可拖动，Esc 退出）。"""
+"""tkinter 置顶悬浮字幕窗（暗色半透明，可拖动，Esc 退出）。
+
+翻译开启时原文/译文成对显示；按需翻译关闭时只显示识别原文。
+"""
 from __future__ import annotations
 
 import os
@@ -8,6 +11,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
 
+from .capture import SOURCES, SOURCE_LABELS
 from .transcriber import MeetingTranscriber
 
 BG = "#1f2328"
@@ -33,6 +37,13 @@ ENGINES: dict[str, tuple[str, str]] = {
     "sensevoice": ("SenseVoice", "块级整句 · 更准 · 停顿即断句"),
 }
 
+# 音频源展示标签（键与 capture.SOURCES 一致）
+SOURCE_OPTIONS: dict[str, str] = {
+    "loopback": "系统声音",
+    "microphone": "麦克风",
+    "both": "系统+麦克风",
+}
+
 
 class SubtitleWindow:
     def __init__(self, cfg, transcriber: MeetingTranscriber):
@@ -45,6 +56,11 @@ class SubtitleWindow:
         self._started_once = False     # 是否已经开过一场（决定中央提示是否还显示）
         # 引擎切换结果队列：后台线程投递，UI 主线程消费（tkinter 非线程安全）
         self._engine_result: "queue_mod.Queue[tuple]" = queue_mod.Queue()
+        # 音频源切换结果队列（设备枚举可能耗时，同样放后台线程）
+        self._source_result: "queue_mod.Queue[tuple]" = queue_mod.Queue()
+        # 翻译后端可用性（预检结果到达前先乐观显示为可用）
+        self._tr_ok = True
+        self._source_switching = False
 
         self.root = tk.Tk()
         self.root.title("会议实时字幕")
@@ -70,11 +86,11 @@ class SubtitleWindow:
         self.status.pack(side="left", padx=10)
         self.lang_lbl = tk.Label(
             bar,
-            text=f"{self.cfg.asr.source_lang.upper()} → {self.cfg.translate.target_lang.upper()}",
+            text=f"AUTO → {self.cfg.translate.target_lang.upper()}",
             fg=FG_PARTIAL, bg=BG, font=("Consolas", 10))
         self.lang_lbl.pack(side="left", padx=6)
         # 翻译后端状态徽标（预检结果在启动后异步到达，这里先显示占位）
-        tr_ok = self.t.translator.enabled
+        tr_ok = self.t.translator.enabled and self.t.translate_on
         self.tr_lbl = tk.Label(
             bar,
             text=("翻译已就绪" if tr_ok else "仅转写"),
@@ -121,7 +137,37 @@ class SubtitleWindow:
                                 fg="#c9d1d9", relief="flat",
                                 font=("Microsoft YaHei", 9, "italic"), cursor="hand2")
         self.rs_btn.pack(side="right", padx=4, pady=4)
-        for w in (bar, self.status, self.lang_lbl, self.tr_lbl):
+        for w in (bar, self.status, self.lang_lbl, self.tr_lbl, self.degrade_lbl):
+            w.bind("<ButtonPress-1>", self._press)
+            w.bind("<B1-Motion>", self._motion)
+
+        # ---- 第二行工具条：音频源选择 + 按需翻译开关 ----
+        bar2 = tk.Frame(self.root, bg=BG)
+        bar2.pack(fill="x", side="top")
+        tk.Label(bar2, text="音频源", fg=FG_PARTIAL, bg=BG,
+                 font=("Microsoft YaHei", 9)).pack(side="left", padx=(10, 2))
+        self._source_label_by_name = {s: SOURCE_OPTIONS.get(s, SOURCE_LABELS[s])
+                                      for s in SOURCES}
+        self._source_name_by_label = {v: k for k, v in
+                                      self._source_label_by_name.items()}
+        self.source_var = tk.StringVar(
+            value=self._source_label_by_name.get(self.t.audio_source,
+                                                 self.t.audio_source))
+        self.source_btn = ttk.Combobox(
+            bar2, textvariable=self.source_var, state="readonly", width=14,
+            values=[self._source_label_by_name[s] for s in SOURCES],
+            font=("Microsoft YaHei", 9))
+        self.source_btn.pack(side="left", padx=2, pady=3)
+        self.source_btn.bind("<<ComboboxSelected>>", self._on_source_pick)
+        self.hint_lbl = tk.Label(bar2, text="", fg=FG_PARTIAL, bg=BG,
+                                 font=("Microsoft YaHei", 9))
+        self.hint_lbl.pack(side="left", padx=10)
+        self.tr_btn = tk.Button(bar2, text="", command=self._toggle_translate,
+                                relief="flat", font=("Microsoft YaHei", 9, "bold"),
+                                padx=12, cursor="hand2")
+        self.tr_btn.pack(side="right", padx=8, pady=3)
+        self._refresh_tr_button()
+        for w in (bar2, self.hint_lbl):
             w.bind("<ButtonPress-1>", self._press)
             w.bind("<B1-Motion>", self._motion)
 
@@ -209,6 +255,88 @@ class SubtitleWindow:
         except Exception:  # noqa: BLE001
             pass
 
+    # ---------------- 按需翻译开关 ----------------
+
+    def _refresh_tr_button(self) -> None:
+        """按钮与徽标严格反映当前开关状态，不留显示/实际不一致的中间态。"""
+        on = bool(self.t.translate_on)
+        try:
+            self.tr_btn.config(
+                text="翻译：开" if on else "翻译：关",
+                bg="#238636" if on else "#30363d",
+                fg="#ffffff" if on else "#c9d1d9")
+            self.hint_lbl.config(
+                text=("实时翻译已开启" if on else "仅显示识别文字，不发送翻译请求"))
+        except Exception:  # noqa: BLE001
+            pass
+        self._refresh_tr_badge()
+
+    def _refresh_tr_badge(self) -> None:
+        """后端可用性 + 用户开关 两个维度合成顶部徽标。"""
+        on = bool(self.t.translate_on) and self._tr_ok and self.t.translator.enabled
+        try:
+            self.tr_lbl.config(text="翻译已就绪" if on else "仅转写",
+                               fg="#3fb950" if on else "#d29922")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _toggle_translate(self) -> None:
+        """用户点「翻译」按钮：会议中途也能开/关，不重启、不影响已落盘内容。"""
+        want = not self.t.translate_on
+        ok, msg = self.t.set_translate(want)
+        self._refresh_tr_button()
+        self._append(f"{'✓' if ok else '✗'} {msg}", "note" if ok else "err")
+
+    # ---------------- 音频源切换 ----------------
+
+    def _set_source_selectable(self, selectable: bool) -> None:
+        try:
+            self.source_btn.config(state="readonly" if selectable else "disabled")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_source_pick(self, _event=None) -> None:
+        """选择音频源 → 后台线程解析设备 → 结果经队列回主线程。"""
+        label = self.source_var.get()
+        source = self._source_name_by_label.get(label)
+        if source is None or source == self.t.audio_source:
+            return
+        if self.t.running:
+            self._append("采集中无法切换音频源，请先停止采集", "note")
+            self.source_var.set(self._source_label_by_name.get(
+                self.t.audio_source, self.t.audio_source))
+            return
+        if self._source_switching:
+            return
+        self._source_switching = True
+        self._set_source_selectable(False)
+        self._append(f"正在切换到 {label}…", "note")
+
+        import threading as _threading
+
+        def work() -> None:
+            ok, msg = self.t.switch_source(source)
+            self._source_result.put((source, ok, msg))
+
+        _threading.Thread(target=work, daemon=True).start()
+
+    def _source_switch_done(self, source: str, ok: bool, msg: str) -> None:
+        """音频源切换完成（已在 UI 主线程）。"""
+        self._source_switching = False
+        self._set_source_selectable(not self.t.running)
+        # 无论成功失败都回填为真实音源，避免显示与实际不符
+        self.source_var.set(self._source_label_by_name.get(
+            self.t.audio_source, self.t.audio_source))
+        self._append(f"{'✓' if ok else '✗'} {msg}", "note" if ok else "err")
+
+    def _drain_source_results(self) -> None:
+        try:
+            while True:
+                source, ok, msg = self._source_result.get_nowait()
+                self._source_switch_done(source, ok, msg)
+        except queue_mod.Empty:
+            pass
+
     def _toggle(self) -> None:
         """开始 / 停止 采集。
 
@@ -231,8 +359,11 @@ class SubtitleWindow:
 
     def _set_state(self, state: str) -> None:
         """统一刷新状态标签与按钮文案。"""
-        # 采集中禁止切换识别引擎
-        self._set_engine_selectable(state != "running")
+        # 采集中禁止切换识别引擎与音频源（都在被采集线程占用）
+        selectable = state != "running"
+        self._set_engine_selectable(selectable)
+        if not self._source_switching:
+            self._set_source_selectable(selectable)
         if state == "running":
             self.status.config(text="● 采集中", fg="#3fb950")
             self.btn.config(text="■ 停止", bg="#da3633")
@@ -439,18 +570,32 @@ class SubtitleWindow:
                     # 翻译被停用 → 徽标转为「仅转写」
                     _, ok, _reason = ev
                     if not ok:
-                        self.tr_lbl.config(text="仅转写", fg="#d29922")
+                        self._tr_ok = False
+                        self._refresh_tr_badge()
+                elif kind == "trswitch":
+                    # 翻译开关变化（也可能来自控制台/脚本）→ 同步按钮与徽标
+                    self._refresh_tr_button()
+                elif kind == "lang":
+                    # 自动识别到本句语种 → 刷新顶部语种方向徽标
+                    _, _det, _tgt, det_label, tgt_label = ev
+                    self.lang_lbl.config(text=f"{det_label} → {tgt_label}")
+                elif kind == "source":
+                    # 音频源切换成功 → 同步下拉框与提示
+                    _, src, name = ev
+                    self.source_var.set(self._source_label_by_name.get(src, src))
+                    self.hint_lbl.config(text=f"当前设备：{name}")
                 elif kind == "preflight":
                     # 后台预检完成 → 刷新翻译徽标
                     _, ok, msg = ev
-                    if ok:
-                        self.tr_lbl.config(text="翻译已就绪", fg="#3fb950")
-                    else:
-                        self.tr_lbl.config(text="仅转写", fg="#d29922")
+                    self._tr_ok = bool(ok)
+                    self._refresh_tr_badge()
+                    # 用户没开翻译时不该拿后端预检失败去打扰他
+                    if not ok and self.t.translate_on:
                         self._append(f"翻译后端未就绪：{_brief_msg(msg)}", "note")
         except queue_mod.Empty:
             pass
         self._drain_engine_results()
+        self._drain_source_results()
         self.root.after(80, self._poll)
 
     def _drain_engine_results(self) -> None:

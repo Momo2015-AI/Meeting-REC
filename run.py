@@ -4,7 +4,9 @@
     python run.py                      # 悬浮字幕窗模式
     python run.py --no-ui              # 无界面模式（控制台输出）
     python run.py --no-ui --duration 60
-    python run.py --list-devices       # 列出输出/环录设备
+    python run.py --source microphone  # 用麦克风采集（外部声音）
+    python run.py --translate          # 启动即开启翻译（默认按需，启动不翻译）
+    python run.py --list-devices       # 列出输出/环录/输入设备
 """
 from __future__ import annotations
 
@@ -61,7 +63,13 @@ def main() -> int:
     ap.add_argument("--config", default="", help="配置文件路径（默认自动选择 config.local.toml > config.toml）")
     ap.add_argument("--no-ui", action="store_true", help="无界面模式（控制台输出）")
     ap.add_argument("--duration", type=float, default=0, help="运行秒数，0=持续直到 Ctrl+C")
-    ap.add_argument("--list-devices", action="store_true", help="列出音频输出与环录设备")
+    ap.add_argument("--list-devices", action="store_true", help="列出音频输出与输入设备")
+    ap.add_argument("--source", default="", choices=("loopback", "microphone", "both"),
+                    help="覆盖配置中的采集源：loopback=系统声音 / microphone=麦克风 / both=两者混音")
+    ap.add_argument("--translate", dest="translate", action="store_true",
+                    default=None, help="启动即开启翻译（覆盖 [translate] start_on）")
+    ap.add_argument("--no-translate", dest="translate", action="store_false",
+                    help="启动时不翻译，只显示识别文字（默认行为）")
     args = ap.parse_args()
 
     if args.list_devices:
@@ -74,12 +82,22 @@ def main() -> int:
         print("== Loopback 环录设备 ==")
         for name, _id in info["loopbacks"]:
             print(f"  [环录] {name}")
+        print("== 输入设备（麦克风） ==")
+        for name, _id in info["microphones"]:
+            print(f"  [麦克风] {name}")
         return 0
 
     cfg = load_config(_resolve_config_path(args.config))
+    if args.source:
+        cfg.audio.source = args.source
+    if args.translate is not None:
+        cfg.translate.start_on = args.translate
     print(f"[init] 配置文件：{_resolve_config_path(args.config).name}")
     print(f"[init] 识别模型：{cfg.asr.model_dir}")
-    print(f"[init] 语种方向：{cfg.asr.source_lang.upper()} → {cfg.translate.target_lang.upper()}")
+    print(f"[init] 语种方向：{cfg.asr.source_lang.upper()} → {cfg.translate.target_lang.upper()}"
+          f"（自动中英识别：{'开' if cfg.asr.auto_lang else '关'}）")
+    print(f"[init] 音频来源：{cfg.audio.source}")
+    print(f"[init] 翻译开关：{'开启' if cfg.translate.start_on else '关闭（按需翻译）'}")
     print(f"[init] 翻译后端：{cfg.translate.backend} {cfg.translate.base_url} "
           f"model={cfg.translate.model} (enabled={cfg.translate.enabled})")
     print(f"[init] 停止后自动总结：{'开启' if cfg.summary.enabled else '关闭'}")
@@ -89,7 +107,15 @@ def main() -> int:
     # 翻译后端预检：放到后台线程，避免拖慢窗口弹出。
     # 超时给 8s（默认 3s 对慢响应后端偏紧）；即便预检失败也不会永久停用翻译，
     # 运行期首句仍会真实重试（见 Translator.preflight 注释）。
+    # ★ 按需翻译默认关闭时**完全跳过预检**：用户没要译文，就不该发出任何
+    #   请求（连探测也不发）。等他点「翻译」按钮后，首句会真实重试并自愈。
     def _preflight() -> None:
+        if not t.translate_on:
+            msg = "按需翻译未开启，已跳过后端预检"
+            t.translate_status = msg
+            t.events.put(("preflight", True, msg))
+            print(f"[init] {msg}（开启翻译后首句会真实重试）")
+            return
         ok, msg = t.translator.preflight(timeout=8.0)
         t.translate_status = msg
         t.events.put(("preflight", ok, msg))
@@ -161,6 +187,13 @@ def _drain_console(t: MeetingTranscriber) -> None:
             elif ev[0] == "trstatus":
                 _, ok, reason = ev
                 print(f"\n[status] 翻译{'可用' if ok else '已停用'}：{reason}")
+            elif ev[0] == "lang":
+                _, _det, _tgt, det_label, tgt_label = ev
+                print(f"\n[lang] 识别语种：{det_label} → {tgt_label}")
+            elif ev[0] == "trswitch":
+                print(f"\n[translate] {'已开启翻译' if ev[1] else '已关闭翻译（仅显示原文）'}")
+            elif ev[0] == "source":
+                print(f"\n[source] 音频源已切换：{ev[1]}（{ev[2]}）")
     except queue_mod.Empty:
         pass
 
